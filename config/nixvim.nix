@@ -1191,7 +1191,7 @@
     # conform-nvim
     {
       key = "<leader>F";
-      action = "<cmd>lua require(\"conform\").format({ bufnr = args.buf, async = true })<CR>";
+      action = "<cmd>lua require(\"conform\").format({ bufnr = 0, async = true })<CR>";
       options.desc = "Format buffer";
     }
 
