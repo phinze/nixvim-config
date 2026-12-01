@@ -561,6 +561,179 @@
       end
     end
 
+    -- vimux, for Rex. <leader>v prompts for a shell command and runs it in a
+    -- runner pane; <CR> saves everything and reruns the last one. The runner
+    -- is the nearest bare shell in nvim's Rex window (one whose shell is its
+    -- own foreground process, so nothing else is there to catch the
+    -- keystrokes), or a new split below nvim when there isn't one. The pane
+    -- and command are remembered per nvim session; the prompt's history
+    -- (Up/Down) lives in shada like any input().
+    if vim.env.REX_SESSION and vim.env.REX_BLOCK then
+      local rex = vim.env.REX_BIN_DIR and (vim.env.REX_BIN_DIR .. "/rex") or "rex"
+      local runner = { block = nil, cmd = nil }
+
+      local function rex_call(args)
+        local res = vim.system(vim.list_extend({ rex }, args), { text = true }):wait()
+        if res.code ~= 0 then
+          return nil, vim.trim(res.stderr or "")
+        end
+        return res.stdout
+      end
+
+      local function rex_json(args)
+        local out, err = rex_call(args)
+        if not out then
+          return nil, err
+        end
+        local ok, decoded = pcall(vim.json.decode, out)
+        return ok and decoded or nil
+      end
+
+      -- Bare means a shell sitting at its prompt: the pane's own process is
+      -- in the foreground, and it's a shell. A pane started straight into a
+      -- program (`rex split -- top`) also has child == foreground.
+      local shells = { bash = true, dash = true, fish = true, ksh = true, nu = true, sh = true, zsh = true }
+      local function is_bare(block)
+        local p = rex_json({ "block", "call", "-b", block, "process" })
+        if not (p and type(p.child) == "table" and type(p.foreground) == "table") then
+          return false
+        end
+        return p.child.pid == p.foreground.pid and shells[p.foreground.name] == true
+      end
+
+      -- block_id -> {x, y, w, h} for every pane in the Rex window holding nvim.
+      local function sibling_rects()
+        local s = rex_json({ "session", "inspect", vim.env.REX_SESSION, "--json" })
+        for _, win in ipairs(s and s.windows or {}) do
+          local rects = {}
+          local function walk(node)
+            if type(node) ~= "table" then
+              return
+            end
+            if node.block_id and node.rect then
+              rects[node.block_id] = node.rect
+            end
+            if node.split then
+              walk(node.split.before)
+              walk(node.split.after)
+            end
+          end
+          for _, layer in ipairs(win.layers or {}) do
+            walk(layer.layout)
+          end
+          if rects[vim.env.REX_BLOCK] then
+            return rects
+          end
+        end
+        return {}
+      end
+
+      -- Nearest by the gap between edges (touching panes score 0), then by
+      -- distance between centers.
+      local function nearest_bare_shell()
+        local rects = sibling_rects()
+        local me = rects[vim.env.REX_BLOCK]
+        if not me then
+          return nil
+        end
+        local candidates = {}
+        for id, r in pairs(rects) do
+          if id ~= vim.env.REX_BLOCK then
+            local gap = math.max(0, r[1] - (me[1] + me[3]), me[1] - (r[1] + r[3]))
+              + math.max(0, r[2] - (me[2] + me[4]), me[2] - (r[2] + r[4]))
+            local cx = (r[1] + r[3] / 2) - (me[1] + me[3] / 2)
+            local cy = (r[2] + r[4] / 2) - (me[2] + me[4] / 2)
+            table.insert(candidates, { id = id, gap = gap, dist = cx * cx + cy * cy })
+          end
+        end
+        table.sort(candidates, function(a, b)
+          if a.gap ~= b.gap then
+            return a.gap < b.gap
+          end
+          return a.dist < b.dist
+        end)
+        for _, c in ipairs(candidates) do
+          if is_bare(c.id) then
+            return c.id
+          end
+        end
+      end
+
+      local function runner_block()
+        if runner.block and sibling_rects()[runner.block] then
+          return runner.block
+        end
+        runner.block = nearest_bare_shell()
+        if not runner.block then
+          local created = rex_json({
+            "split", "-b", vim.env.REX_BLOCK, "--split=below", "--ratio", "30",
+            "--focus=false", "-c", vim.fn.getcwd(), "--json",
+          })
+          runner.block = created and created.block_ids and created.block_ids[1]
+        end
+        return runner.block
+      end
+
+      local function run(cmd)
+        local block = runner_block()
+        if not block then
+          vim.notify("rex runner: couldn't find or create a pane", vim.log.levels.ERROR)
+          return
+        end
+        if not is_bare(block) then
+          vim.notify("rex runner: pane is busy, not typing into it", vim.log.levels.WARN)
+          return
+        end
+        runner.cmd = cmd
+        local ok, err = rex_call({ "send", "-b", block, "--", cmd })
+        if ok then
+          ok, err = rex_call({ "send-key", "-b", block, "enter" })
+        end
+        if not ok then
+          vim.notify("rex runner: " .. err, vim.log.levels.ERROR)
+        end
+      end
+
+      local function prompt()
+        local cmd = vim.fn.input({
+          prompt = "Run: ",
+          default = runner.cmd or "",
+          completion = "shellcmd",
+          cancelreturn = "",
+        })
+        if cmd ~= "" then
+          vim.cmd("silent! wall")
+          run(cmd)
+        end
+      end
+
+      vim.api.nvim_create_user_command("RexRun", function(opts)
+        if opts.args == "" then
+          prompt()
+        else
+          run(opts.args)
+        end
+      end, { nargs = "*", complete = "shellcmd", desc = "Run a command in the Rex runner pane" })
+
+      vim.keymap.set("n", "<leader>v", prompt, { desc = "Run command in Rex runner" })
+      -- Only in ordinary file buffers: quickfix, oil, the cmdline window and
+      -- friends keep their own <CR>.
+      vim.keymap.set("n", "<CR>", function()
+        if vim.bo.buftype ~= "" then
+          return "<CR>"
+        end
+        vim.schedule(function()
+          vim.cmd("silent! wall")
+          if runner.cmd then
+            run(runner.cmd)
+          else
+            prompt()
+          end
+        end)
+        return ""
+      end, { expr = true, desc = "Save all and rerun last Rex runner command" })
+    end
+
     -- Snacks keys converted images by src + page, without considering the
     -- source mtime. It also keeps decoded images in memory, so reloading a
     -- Markdown buffer still reuses an old SVG or PDF. Track the local files
