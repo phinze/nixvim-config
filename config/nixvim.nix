@@ -101,6 +101,11 @@
     settings = {
       formatters_by_ft = {
         "_" = [ "trim_whitespace" ];
+        # gleam format runs through the LSP. A table with only lsp_format keeps
+        # the "_" trim_whitespace fallback from shadowing it.
+        gleam = {
+          lsp_format = "prefer";
+        };
         go = [
           "goimports"
           "golines"
@@ -178,6 +183,7 @@
         function(bufnr)
           -- Only allow auto-format for languages with standard formatters
           local allowed_filetypes = {
+            "gleam",     -- gleam format is the only style
             "go",        -- gofmt is the standard
             "rust",      -- rustfmt is the standard
             "nix",       -- alejandra/nixfmt are standard
@@ -277,6 +283,12 @@
         enable = true;
       };
       gopls.enable = true;
+      # gleam lsp ships inside the gleam binary. Use whichever gleam the
+      # project's devshell puts on PATH so the LSP matches the compiler.
+      gleam = {
+        enable = true;
+        package = null;
+      };
       terraformls.enable = true;
       rust_analyzer = {
         enable = true;
